@@ -50,12 +50,14 @@ jobs:
             RUN_CREATED_AT=""   # tick.py usa l'ora attuale
           fi
           export RUN_CREATED_AT
-          # Run precedenti: se cron-job.org ha preso un 502 e la run non e' nata, tick recupera lo slot perso.
-          if ! PREV_RUNS_CREATED_AT="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tick.yml/runs?per_page=10" \
-            -q "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .created_at < \"$RUN_CREATED_AT\") | .created_at] | join(\" \")")"; then
-            PREV_RUNS_CREATED_AT=""   # niente recupero, ma i giri dello slot partono
+          # Altre run recenti con il loro stato. tick recupera gli slot senza una run partita davvero: run mai nata
+          # (502 su cron-job.org) o rimasta in coda durante un guasto di Actions ("Run failed at startup").
+          # Se invece questa run parte in ritardo e una successiva l'ha gia' recuperata, tick non rilancia.
+          if ! RUNS_JSON="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tick.yml/runs?per_page=20" \
+            -q "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID) | {created_at, status, conclusion}]")"; then
+            RUNS_JSON=""   # niente recupero, ma i giri dello slot partono
           fi
-          export PREV_RUNS_CREATED_AT
+          export RUNS_JSON
           ARGS=()
           if [ -n "$ORA" ]; then ARGS+=(--ora "$ORA"); fi
           if [ "$DRY" = true ]; then ARGS+=(--dry-run); fi

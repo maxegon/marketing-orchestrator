@@ -75,11 +75,24 @@ def _shift(hhmm, minuti):
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
-def mancanti(hhmm, slot_precedenti, indietro=2):
-    """Slot persi subito prima di hhmm (max `indietro` x 5 min), es. cron-job.org che riceve un 502 e non crea la run.
-    Recupera solo se il ticker era attivo: deve esserci almeno una run nei 30 minuti prima."""
-    visti = set(slot_precedenti)
-    if not any(_shift(hhmm, -5 * k) in visti for k in range(1, 7)):
+INDIETRO = 3  # slot da 5 minuti recuperabili (15 min: copre i guasti brevi di Actions, es. 07/12/2026 20:15-20:25)
+NON_PARTITA = {"queued", "waiting", "pending", "requested"}
+ESITO_NULLO = {"startup_failure", "cancelled", "skipped"}
+
+
+def partita(run):
+    """La run ha avuto un runner e ha lanciato i suoi giri. Una run rimasta in coda durante un guasto di Actions
+    ("Run failed at startup", "No jobs were run") esiste ma non ha lanciato nulla."""
+    return run.get("status") not in NON_PARTITA and run.get("conclusion") not in ESITO_NULLO
+
+
+def mancanti(hhmm, slot_partite, slot_create=None, indietro=INDIETRO):
+    """Slot persi subito prima di hhmm (max `indietro` x 5 min): run mai creata (cron-job.org che riceve un 502)
+    oppure creata ma mai partita (guasto di Actions). `slot_partite` = slot delle run che hanno girato davvero.
+    Recupera solo se il ticker era attivo: deve esserci almeno una run creata nei 30 minuti prima."""
+    visti = set(slot_partite)
+    attivi = visti | set(slot_create or ())
+    if not any(_shift(hhmm, -5 * k) in attivi for k in range(1, 7)):
         return []
     out = []
     for k in range(1, indietro + 1):
@@ -88,6 +101,28 @@ def mancanti(hhmm, slot_precedenti, indietro=2):
             break
         out.append(s)
     return sorted(out)
+
+
+def _iso(x):
+    return dt.datetime.fromisoformat(x.replace("Z", "+00:00"))
+
+
+def _distanza(da, a):
+    """Minuti da slot `da` a slot `a` (0-1435, a cavallo della mezzanotte)."""
+    return (int(a[:2]) * 60 + int(a[3:]) - int(da[:2]) * 60 - int(da[3:])) % (24 * 60)
+
+
+def recuperata_da(creata, adesso, runs, indietro=INDIETRO):
+    """Run partita in ritardo (rimasta in coda durante un guasto): se nel frattempo una run successiva è partita entro
+    `indietro` slot, quella ci ha visti in coda e ha già lanciato i nostri giri. Ritorna la sua ora di creazione o None.
+    Conta solo le run create almeno 30 s prima di adesso, cioè quando noi eravamo ancora in coda."""
+    mio = slot(creata)
+    for r in runs:
+        c = _iso(r["created_at"])
+        if creata < c < adesso - dt.timedelta(seconds=30) and partita(r) \
+                and 0 < _distanza(mio, slot(c)) <= 5 * indietro:
+            return r["created_at"]
+    return None
 
 
 def http_dispatch(url, body, token):
@@ -141,15 +176,26 @@ def main(argv=None):
         hhmm = a.ora
     else:
         iso = a.adesso or os.environ.get("RUN_CREATED_AT") or dt.datetime.now(dt.timezone.utc).isoformat()
-        hhmm = slot(dt.datetime.fromisoformat(iso.replace("Z", "+00:00")))
+        creata = _iso(iso)
+        hhmm = slot(creata)
     giri = due(cfg, hhmm)
     print(f"Slot {hhmm} (Roma): {len(giri)} giri")
     if not a.ora:
-        prec = [slot(dt.datetime.fromisoformat(x.replace("Z", "+00:00")))
-                for x in os.environ.get("PREV_RUNS_CREATED_AT", "").split()]
-        for s in mancanti(hhmm, prec):
+        # RUNS_JSON: le altre run di tick.yml, [{"created_at", "status", "conclusion"}, ...] (vuoto = niente recupero)
+        try:
+            runs = json.loads(os.environ.get("RUNS_JSON") or "[]")
+        except ValueError:
+            runs = []
+        da = recuperata_da(creata, dt.datetime.now(dt.timezone.utc), runs)
+        if da:
+            print(f"Run partita in ritardo: i giri dello slot {hhmm} li ha già lanciati la run creata alle {da}")
+            return 0
+        prima = [r for r in runs if _iso(r["created_at"]) < creata]
+        partite = [slot(_iso(r["created_at"])) for r in prima if partita(r)]
+        create = [slot(_iso(r["created_at"])) for r in prima]
+        for s in mancanti(hhmm, partite, create):
             rec = due(cfg, s)
-            print(f"Slot {s} senza run (tick perso): recupero {len(rec)} giri")
+            print(f"Slot {s} senza run partita (tick perso o rimasto in coda): recupero {len(rec)} giri")
             giri = rec + giri
     if not giri:
         return 0

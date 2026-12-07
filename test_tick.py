@@ -54,17 +54,86 @@ class Recupero(unittest.TestCase):
     def test_primo_tick_del_mattino_non_recupera_la_notte(self):
         self.assertEqual(tick.mancanti("06:00", ["23:55"]), [])
 
-    def test_main_recupera(self):
-        import contextlib, io, os
-        os.environ["PREV_RUNS_CREATED_AT"] = "2026-11-19T18:45:02Z 2026-11-19T18:50:01Z"
+    def test_massimo_tre_slot(self):
+        self.assertEqual(tick.mancanti("09:45", ["09:20"]), ["09:30", "09:35", "09:40"])
+
+    def test_run_in_coda_non_contano_come_partite(self):
+        # guasto di Actions del 07/12/2026: 20:15, 20:20, 20:25 create ma mai partite
+        self.assertEqual(tick.mancanti("20:30", ["20:10"], ["20:10", "20:15", "20:20", "20:25"]),
+                         ["20:15", "20:20", "20:25"])
+
+    def test_ticker_attivo_anche_se_solo_run_in_coda(self):
+        self.assertEqual(tick.mancanti("20:30", [], ["20:25"]), ["20:15", "20:20", "20:25"])
+
+    def test_partita(self):
+        self.assertTrue(tick.partita({"status": "completed", "conclusion": "success"}))
+        self.assertTrue(tick.partita({"status": "completed", "conclusion": "failure"}))  # ha lanciato qualcosa
+        self.assertTrue(tick.partita({"status": "in_progress", "conclusion": None}))
+        self.assertFalse(tick.partita({"status": "queued", "conclusion": None}))
+        self.assertFalse(tick.partita({"status": "completed", "conclusion": "startup_failure"}))
+        self.assertFalse(tick.partita({"status": "completed", "conclusion": "cancelled"}))
+
+    def _main(self, runs, adesso):
+        import contextlib, io, json, os
+        os.environ["RUNS_JSON"] = json.dumps(runs)
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rc = tick.main(["--dry-run", "--adesso", "2026-11-19T19:00:03Z"])
+                rc = tick.main(["--dry-run", "--adesso", adesso])
         finally:
-            os.environ.pop("PREV_RUNS_CREATED_AT")
+            os.environ.pop("RUNS_JSON")
         self.assertEqual(rc, 0)
-        self.assertIn("Slot 19:55 senza run", buf.getvalue())
+        return buf.getvalue()
+
+    def test_main_recupera(self):
+        out = self._main([{"created_at": "2026-11-19T18:45:02Z", "status": "completed", "conclusion": "success"},
+                          {"created_at": "2026-11-19T18:50:01Z", "status": "completed", "conclusion": "success"}],
+                         "2026-11-19T19:00:03Z")
+        self.assertIn("Slot 19:55 senza run", out)
+
+    def test_main_recupera_run_rimaste_in_coda(self):
+        ok = {"status": "completed", "conclusion": "success"}
+        coda = {"status": "queued", "conclusion": None}
+        out = self._main([dict(ok, created_at="2026-12-07T19:10:33Z"), dict(coda, created_at="2026-12-07T19:15:34Z"),
+                          dict(coda, created_at="2026-12-07T19:20:34Z"), dict(coda, created_at="2026-12-07T19:25:24Z")],
+                         "2026-12-07T19:30:48Z")
+        for s in ("20:15", "20:20", "20:25"):
+            self.assertIn(f"Slot {s} senza run partita", out)
+
+    def test_main_run_in_ritardo_gia_recuperata_non_rilancia(self):
+        # la run delle 20:00 resta in coda; quella delle 20:05 parte e la recupera; poi parte anche quella delle 20:00
+        out = self._main([{"created_at": "2026-12-07T18:50:00Z", "status": "completed", "conclusion": "success"},
+                          {"created_at": "2026-12-07T19:05:00Z", "status": "completed", "conclusion": "success"}],
+                         "2026-12-07T19:00:00Z")
+        self.assertIn("già lanciati", out)
+        self.assertNotIn("[dry-run]", out)
+
+
+class RecuperataDa(unittest.TestCase):
+    C = dt.datetime(2026, 12, 7, 19, 20, 34, tzinfo=UTC)   # slot 20:20 di Roma
+    OK = {"status": "completed", "conclusion": "success"}
+
+    def test_successiva_partita_nella_finestra(self):
+        runs = [dict(self.OK, created_at="2026-12-07T19:30:48Z")]
+        self.assertEqual(tick.recuperata_da(self.C, self.C + dt.timedelta(minutes=40), runs), "2026-12-07T19:30:48Z")
+
+    def test_successiva_in_coda_non_conta(self):
+        runs = [{"created_at": "2026-12-07T19:25:24Z", "status": "queued", "conclusion": None}]
+        self.assertIsNone(tick.recuperata_da(self.C, self.C + dt.timedelta(minutes=40), runs))
+
+    def test_successiva_fuori_finestra_non_conta(self):
+        runs = [dict(self.OK, created_at="2026-12-07T19:40:33Z")]   # 20 minuti dopo: non ci recupera
+        self.assertIsNone(tick.recuperata_da(self.C, self.C + dt.timedelta(minutes=40), runs))
+
+    def test_successiva_nata_dopo_la_nostra_partenza_non_conta(self):
+        # siamo partiti in tempo (adesso = 10 s dopo la creazione della successiva): lei ci ha visti partiti
+        runs = [dict(self.OK, created_at="2026-12-07T19:25:24Z")]
+        adesso = dt.datetime(2026, 12, 7, 19, 25, 34, tzinfo=UTC)
+        self.assertIsNone(tick.recuperata_da(self.C, adesso, runs))
+
+    def test_precedenti_non_contano(self):
+        runs = [dict(self.OK, created_at="2026-12-07T19:15:34Z")]
+        self.assertIsNone(tick.recuperata_da(self.C, self.C + dt.timedelta(minutes=40), runs))
 
 
 class Dispatch(unittest.TestCase):
